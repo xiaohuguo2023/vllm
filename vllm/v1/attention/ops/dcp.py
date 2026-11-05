@@ -1504,6 +1504,31 @@ class MLADCPManager:
         is_lse_base_on_e: bool,
         use_pcp: bool,
     ) -> DCPCombine:
+        if self.use_a2a and not use_pcp:
+            from vllm.v1.attention.ops.rocm_aiter_dcp import (
+                try_create_aiter_lse_combine,
+            )
+
+            fallback = functools.partial(
+                dcp_a2a_lse_reduce,
+                cp_group=self.group,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
+            mailbox_combine = try_create_aiter_lse_combine(
+                self.group,
+                self.device,
+                self.max_num_tokens,
+                num_heads,
+                head_dim,
+                dtype,
+                self.num_ubatches,
+                is_lse_base_on_e,
+                fallback,
+            )
+            if mailbox_combine is not None:
+                logger.info_once("Using AITER mailbox DCP A2A for MLA.")
+                return mailbox_combine
+
         direct_workspace = None
         if self.use_a2a:
             direct_workspace = get_direct_dcp_a2a_workspace(
@@ -1571,6 +1596,25 @@ class MLADCPManager:
         head_dim: int,
         dtype: torch.dtype,
     ) -> Callable[[torch.Tensor], torch.Tensor]:
+        from vllm.v1.attention.ops.rocm_aiter_dcp import (
+            try_create_aiter_query_gather,
+        )
+
+        mailbox_gather = try_create_aiter_query_gather(
+            self.group,
+            self.device,
+            self.max_num_tokens,
+            num_heads,
+            head_dim,
+            dtype,
+            self.num_ubatches,
+            self.padded_num_heads,
+            self._gather_query,
+        )
+        if mailbox_gather is not None:
+            logger.info_once("Using AITER mailbox DCP query gather for MLA.")
+            return mailbox_gather
+
         direct_workspace = get_direct_dcp_q_gather_workspace(
             self.group,
             self.device,

@@ -319,6 +319,23 @@ class TestDirectDCPGating:
                 3,
             )
 
+    def test_aiter_mailbox_rejects_unsupported_query_layout(self, monkeypatch):
+        from vllm.v1.attention.ops import rocm_aiter_dcp
+
+        monkeypatch.setattr(rocm_aiter_dcp, "_mailbox_available", lambda group: True)
+        result = rocm_aiter_dcp.try_create_aiter_query_gather(
+            _FakeGroupCoordinator(),
+            torch.device("cpu"),
+            64,
+            12,
+            576,
+            torch.bfloat16,
+            1,
+            None,
+            MagicMock(),
+        )
+        assert result is None
+
 
 def _manager_config(dcp_comm_backend: str = "a2a"):
     config = MagicMock()
@@ -332,11 +349,25 @@ def _manager_config(dcp_comm_backend: str = "a2a"):
     return config
 
 
-def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
+@pytest.mark.parametrize("use_mailbox", [False, True])
+def test_mla_dcp_manager_selects_direct_backends(monkeypatch, use_mailbox):
     import vllm.v1.attention.ops.dcp as dcp_manager
+    import vllm.v1.attention.ops.rocm_aiter_dcp as rocm_aiter_dcp
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
+    mailbox_combine = MagicMock()
+    mailbox_query = MagicMock()
+    monkeypatch.setattr(
+        rocm_aiter_dcp,
+        "try_create_aiter_lse_combine",
+        MagicMock(return_value=mailbox_combine if use_mailbox else None),
+    )
+    monkeypatch.setattr(
+        rocm_aiter_dcp,
+        "try_create_aiter_query_gather",
+        MagicMock(return_value=mailbox_query if use_mailbox else None),
+    )
     direct_a2a = MagicMock()
     direct_query = MagicMock()
     direct_kv = MagicMock()
@@ -368,7 +399,9 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
     )
     workspace = torch.empty(96, 8)
 
-    assert manager.query_gather == direct_query.gather
+    assert manager.query_gather == (
+        mailbox_query if use_mailbox else direct_query.gather
+    )
     manager.init_kv_gather(workspace, 64)
     gathered_kv, local_kv = torch.empty(4, 8), torch.empty(2, 8)
     manager.kv_gather(gathered_kv, local_kv)
@@ -382,13 +415,23 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    direct_a2a.lse_reduce.assert_called_once_with(
-        output,
-        lse,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
-        is_lse_base_on_e=False,
-    )
+    if use_mailbox:
+        mailbox_combine.assert_called_once_with(
+            output,
+            lse,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+        dcp_manager.get_direct_dcp_a2a_workspace.assert_not_called()
+        dcp_manager.get_direct_dcp_q_gather_workspace.assert_not_called()
+    else:
+        direct_a2a.lse_reduce.assert_called_once_with(
+            output,
+            lse,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            is_lse_base_on_e=False,
+        )
 
 
 def test_mla_dcp_manager_selects_fallback_backends(monkeypatch):
